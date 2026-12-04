@@ -9,11 +9,12 @@ The second form is for condition ablations: replay_path.py records the same view
 reference run's masks keep the evaluation regions (in beam / echo support) identical across conditions.
 
 Each item is a dict of tensors (size = (h, w)):
-    rgb        3 x h x w   float, 0..1
-    depth      h x w       float, metres (0 where unusable)
-    valid, in_beam, supported   h x w bool
-    sonar      1 x n_r x n_az  float (sqrt of the echo intensity), only if with_sonar=True
-    run, idx   where the sample came from
+    rgb         3 x h x w        float, 0..1
+    depth       h x w            float, metres (0 where unusable)
+    valid, in_beam, supported    h x w bool
+    sonar       1 x R x w        float (sqrt echo intensity; azimuth-aligned to RGB columns when align_sonar=True), if with_sonar=True
+    sonar_maps  8 x h x w        float (depth-free camera-aligned sonar priors from Alignment.py), if with_sonar_maps=True
+    run, idx    where the sample came from
 """
 import json
 import os
@@ -24,6 +25,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
+from Alignment import align_sonar_azimuth_to_camera, make_camera_aligned_sonar_maps
 from run_io import depth_of, list_samples
 from sonar_masks import compute_masks
 
@@ -36,9 +38,14 @@ def _split_spec(spec):
 
 
 class DepthSonarDataset(Dataset):
-    def __init__(self, specs, size=(240, 320), with_sonar=False, thr=0.02, tol=2, train=False,
-                 max_per_run=None):
-        self.size, self.with_sonar, self.thr, self.tol, self.train = tuple(size), with_sonar, thr, tol, train
+    def __init__(self, specs, size=(240, 320), with_sonar=False, align_sonar=True, with_sonar_maps=False,
+                 sonar_ranges=None, thr=0.02, tol=2, train=False, max_per_run=None):
+        self.size = tuple(size)
+        self.with_sonar = with_sonar
+        self.align_sonar = align_sonar
+        self.with_sonar_maps = with_sonar_maps
+        self.sonar_ranges = sonar_ranges
+        self.thr, self.tol, self.train = thr, tol, train
         self.items = []                      # (run, file, ref_file or None, meta, ref_meta)
         for spec in specs:
             run, ref = _split_spec(spec)
@@ -92,7 +99,17 @@ class DepthSonarDataset(Dataset):
         out = {"rgb": rgb_t, "depth": depth_t, "valid": valid, "in_beam": in_beam, "supported": supported,
                "run": os.path.basename(run.rstrip("/\\")), "idx": i}
         if self.with_sonar:
-            out["sonar"] = torch.from_numpy(np.sqrt(np.clip(sonar, 0, None))).float()[None]
+            if self.align_sonar:
+                # Un-mirror and perspective-warp sonar columns so width matches rgb_t (size[1]) 1-to-1
+                sonar_arr = align_sonar_azimuth_to_camera(
+                    sonar, meta, out_width=self.size[1], out_ranges=self.sonar_ranges, apply_sqrt=True
+                )
+            else:
+                sonar_arr = np.sqrt(np.clip(sonar, 0, None)).astype(np.float32)
+            out["sonar"] = torch.from_numpy(np.ascontiguousarray(sonar_arr)).float()[None]
+        if self.with_sonar_maps:
+            maps = make_camera_aligned_sonar_maps(sonar, meta, size=self.size, thr=self.thr)
+            out["sonar_maps"] = torch.from_numpy(np.ascontiguousarray(maps)).float()
 
         if self.train:
             if random.random() < 0.5:                       # mirror the scene (and the sonar's azimuth columns)
@@ -100,6 +117,8 @@ class DepthSonarDataset(Dataset):
                     out[k] = torch.flip(out[k], dims=[-1])
                 if self.with_sonar:
                     out["sonar"] = torch.flip(out["sonar"], dims=[-1])
+                if self.with_sonar_maps:
+                    out["sonar_maps"] = torch.flip(out["sonar_maps"], dims=[-1])
             gain = 1.0 + random.uniform(-0.15, 0.15)       # mild brightness / contrast jitter
             bias = random.uniform(-0.05, 0.05)
             out["rgb"] = (out["rgb"] * gain + bias).clamp(0, 1)
