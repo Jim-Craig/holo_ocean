@@ -17,13 +17,16 @@ Environmental Variations
   --weather       : 'sunny', 'cloudy', 'rainy' (ambient lighting & surface disturbance)
   --particles     : Adds physical optical attenuation and suspended marine snow flocs to camera frames
   --fish          : Simulates dynamic 3D schooling fish across RGB camera, depth map, and imaging sonar
+  --wildlife      : Simulates full marine ecosystem (whales, sharks, dolphins, rays, turtles, octopuses, jellyfish, fish)
+  --current       : 'none', 'gentle', 'moderate', 'strong' (hydrodynamic ocean currents acting on the AUV)
+  --tide          : Water surface tide level adjustment in metres (default: 0.0)
 
 Usage Examples
 --------------
   python record_sessions.py --session pier
   python record_sessions.py --session seabed --altitude 3.0 --turbidity moderate
   python record_sessions.py --session kelp --lighting morning --particles
-  python record_sessions.py --session mixed --turbidity turbid --weather cloudy --fish
+  python record_sessions.py --session mixed --turbidity turbid --weather cloudy --wildlife --current gentle
   python record_sessions.py --session manual --lighting night --fish --fish-count 60
   python record_sessions.py --session pier --no-display   # fast headless recording
 """
@@ -33,6 +36,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import holoocean
 import rig
+from marine_ecosystem import MarineEcosystemSimulator
 
 
 # ==============================================================================
@@ -62,12 +66,18 @@ ap.add_argument("--particles", action="store_true",
                 help="Simulate suspended marine snow particles and optical light attenuation on camera")
 ap.add_argument("--fish", action="store_true",
                 help="Simulate dynamic 3D fish schools across RGB camera, depth map, and imaging sonar")
+ap.add_argument("--wildlife", action="store_true",
+                help="Simulate full marine wildlife (whales, sharks, dolphins, rays, turtles, octopuses, jellyfish, fish)")
 ap.add_argument("--fish-count", type=int, default=48,
-                help="Total number of fish across patrolling schools when --fish is enabled (default: 48)")
+                help="Total number of schooling fish when --fish or --wildlife is enabled (default: 48)")
 ap.add_argument("--fish-schools", type=int, default=4,
-                help="Number of distinct fish schools when --fish is enabled (default: 4)")
+                help="Number of distinct fish schools when --fish or --wildlife is enabled (default: 4)")
 ap.add_argument("--fish-seed", type=int, default=None,
-                help="Optional random seed for reproducible fish schools")
+                help="Optional random seed for reproducible fish and wildlife")
+ap.add_argument("--current", choices=["none", "gentle", "moderate", "strong"], default="none",
+                help="Apply HoloOcean hydrodynamic ocean current forces to the vehicle (default: none)")
+ap.add_argument("--tide", type=float, default=0.0,
+                help="Adjust water surface tide level in metres (default: 0.0)")
 
 # Sensor & Recording Settings
 ap.add_argument("--sonar-range", type=float, default=30.0,
@@ -123,6 +133,13 @@ WEATHER_PRESETS = {
     "rainy":  2,
 }
 
+CURRENT_PRESETS = {
+    "none":     0.0,
+    "gentle":   0.25,
+    "moderate": 0.60,
+    "strong":   1.10,
+}
+
 
 def apply_environmental_conditions(env):
     """Apply visual and physical environmental conditions to the HoloOcean world."""
@@ -135,6 +152,15 @@ def apply_environmental_conditions(env):
     env.change_weather(weather_code)
     if args.weather == "rainy":
         env.set_rain_parameters(0, 300, -1000, 3000)
+
+    # Water Surface Tide Adjustment
+    if abs(args.tide) > 1e-4:
+        env.tide(float(args.tide), 0)
+
+    # Ocean Currents
+    c_spd = CURRENT_PRESETS[args.current]
+    if c_spd > 0.0:
+        env.set_ocean_currents("auv0", [c_spd * 0.85, c_spd * 0.52, 0.0])
 
     # Time of Day / Illumination
     env.change_time_of_day(light["hour"])
@@ -203,547 +229,16 @@ def apply_marine_optical_effects(rgb, depth_img, turbidity_level="clean"):
 
 
 # ==============================================================================
-# Dynamic 3D Multi-Modal Fish School Simulator
+# Dynamic 3D Marine Ecosystem Simulator (from marine_ecosystem.py)
 # ==============================================================================
-FISH_SPECIES = {
-    "sardine": {
-        "back": np.array([48.0, 82.0, 128.0], dtype=np.float32),
-        "belly": np.array([185.0, 205.0, 215.0], dtype=np.float32),
-        "fin": np.array([95.0, 118.0, 140.0], dtype=np.float32),
-        "stripe": np.array([130.0, 175.0, 200.0], dtype=np.float32),
-        "len_range": (0.20, 0.30),
-        "h_ratio": 0.23,
-        "w_ratio": 0.11,
-    },
-    "snapper": {
-        "back": np.array([150.0, 92.0, 58.0], dtype=np.float32),
-        "belly": np.array([212.0, 195.0, 180.0], dtype=np.float32),
-        "fin": np.array([190.0, 120.0, 72.0], dtype=np.float32),
-        "stripe": np.array([218.0, 165.0, 95.0], dtype=np.float32),
-        "len_range": (0.28, 0.44),
-        "h_ratio": 0.31,
-        "w_ratio": 0.14,
-    },
-    "kelp_bass": {
-        "back": np.array([76.0, 96.0, 58.0], dtype=np.float32),
-        "belly": np.array([175.0, 182.0, 152.0], dtype=np.float32),
-        "fin": np.array([92.0, 108.0, 68.0], dtype=np.float32),
-        "stripe": np.array([52.0, 68.0, 42.0], dtype=np.float32),
-        "len_range": (0.30, 0.48),
-        "h_ratio": 0.29,
-        "w_ratio": 0.15,
-    },
-    "reef_gold": {
-        "back": np.array([205.0, 158.0, 38.0], dtype=np.float32),
-        "belly": np.array([232.0, 208.0, 96.0], dtype=np.float32),
-        "fin": np.array([220.0, 178.0, 55.0], dtype=np.float32),
-        "stripe": np.array([45.0, 48.0, 52.0], dtype=np.float32),
-        "len_range": (0.22, 0.36),
-        "h_ratio": 0.34,
-        "w_ratio": 0.13,
-    },
-}
-
-
-class FishSchoolSimulator:
-    """Simulates 3D schooling fish in world space and renders them consistently
-    into FrontCamera (RGB), DepthCam (planar depth), and ImagingSonar (acoustic echoes)."""
-
-    def __init__(self, n_fish=48, n_schools=4, seabed_z=-19.1, seed=None):
-        self.rng = np.random.default_rng(seed)
-        self.n_fish = max(1, int(n_fish))
-        self.n_schools = max(1, min(int(n_schools), self.n_fish))
-        self.seabed_z = float(seabed_z)
-        self.min_z = self.seabed_z + 0.55
-        self.max_z = -1.2
-
-        # Sensor extrinsics matching rig.py / sonar_masks.py
-        self.H = int(rig.H)
-        self.W = int(rig.W)
-        self.fov_deg = float(rig.FOV_DEG)
-        self.f = (self.W / 2.0) / np.tan(np.radians(self.fov_deg / 2.0))
-        self.tilt_rad = np.radians(rig.TILT_DEG)
-        self.cam_loc_frd = np.array([rig.CAM_LOC[0], -rig.CAM_LOC[1], -rig.CAM_LOC[2]], dtype=np.float64)
-
-        # Sonar extrinsics relative to camera frame (x=right, y=down, z=fwd)
-        so_flu = np.array(rig.SONAR_OFFSET, dtype=np.float64)
-        so_frd = np.array([so_flu[0], -so_flu[1], -so_flu[2]], dtype=np.float64)
-        ct, st = np.cos(self.tilt_rad), np.sin(self.tilt_rad)
-        self.sonar_t_cam = np.array([
-            so_frd[1],
-            -st * so_frd[0] + ct * so_frd[2],
-            ct * so_frd[0] + st * so_frd[2],
-        ], dtype=np.float64)
-        rx, ry, rz = np.radians(rig.SONAR_ROT_OFFSET)
-        Rx = np.array([[1, 0, 0], [0, np.cos(rx), -np.sin(rx)], [0, np.sin(rx), np.cos(rx)]])
-        Ry = np.array([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]])
-        Rz = np.array([[np.cos(rz), -np.sin(rz), 0], [np.sin(rz), np.cos(rz), 0], [0, 0, 1]])
-        self.R_sonar_cam = (Rz @ Ry @ Rx).T
-
-        self.r_min = float(rig.SONAR["RangeMin"])
-        self.r_max = float(rig.SONAR["RangeMax"])
-        self.az_deg = float(rig.SONAR["Azimuth"])
-        self.el_deg = float(rig.SONAR["Elevation"])
-        self.n_r = int(rig.SONAR["RangeBins"])
-        self.n_az = int(rig.SONAR["AzimuthBins"])
-        self.flip_az = True
-
-        # State arrays initialized in configure_area()
-        self.configured = False
-        self.manual_recycle = False
-        self.school_anchors = np.zeros((self.n_schools, 3), dtype=np.float64)
-        self.school_orbit_r = np.zeros(self.n_schools, dtype=np.float64)
-        self.school_orbit_w = np.zeros(self.n_schools, dtype=np.float64)
-        self.school_phase = np.zeros(self.n_schools, dtype=np.float64)
-        self.school_species = []
-
-        self.fish_school = np.zeros(self.n_fish, dtype=np.int32)
-        self.pos = np.zeros((self.n_fish, 3), dtype=np.float64)
-        self.vel = np.zeros((self.n_fish, 3), dtype=np.float64)
-        self.wander = np.zeros((self.n_fish, 3), dtype=np.float64)
-        self.length = np.zeros(self.n_fish, dtype=np.float64)
-        self.h_ratio = np.zeros(self.n_fish, dtype=np.float64)
-        self.w_ratio = np.zeros(self.n_fish, dtype=np.float64)
-        self.tail_phase = np.zeros(self.n_fish, dtype=np.float64)
-        self.tail_freq = np.zeros(self.n_fish, dtype=np.float64)
-        self.base_speed = np.zeros(self.n_fish, dtype=np.float64)
-        self.back_col = np.zeros((self.n_fish, 3), dtype=np.float32)
-        self.belly_col = np.zeros((self.n_fish, 3), dtype=np.float32)
-        self.fin_col = np.zeros((self.n_fish, 3), dtype=np.float32)
-        self.stripe_col = np.zeros((self.n_fish, 3), dtype=np.float32)
-        self.has_stripe = np.zeros(self.n_fish, dtype=bool)
-        self.t_sim = 0.0
-
-    def configure_area(self, start_xyz, start_yaw_deg, waypoints=None, session="pier"):
-        """Place patrolling schools along the session's active region."""
-        start_xyz = np.asarray(start_xyz, dtype=np.float64)
-        yaw_rad = np.radians(start_yaw_deg)
-        fwd = np.array([np.cos(yaw_rad), np.sin(yaw_rad), 0.0])
-
-        if session == "kelp":
-            species_pool = ["kelp_bass", "snapper", "sardine", "reef_gold"]
-        elif session == "seabed":
-            species_pool = ["sardine", "snapper", "kelp_bass", "reef_gold"]
-        else:
-            species_pool = ["snapper", "sardine", "reef_gold", "kelp_bass"]
-
-        self.manual_recycle = not bool(waypoints)
-        anchors = []
-        # Always place the first school 6.5m ahead of the AUV's initial view
-        p0 = start_xyz + fwd * 6.5 + np.array([0.0, 0.0, self.rng.uniform(-1.0, 0.6)])
-        p0[2] = np.clip(p0[2], self.min_z + 0.5, self.max_z - 0.5)
-        anchors.append(p0)
-
-        if waypoints:
-            wp_arr = np.asarray([w[:3] for w in waypoints], dtype=np.float64)
-            idxs = np.linspace(0, len(wp_arr) - 1, max(1, self.n_schools - 1), dtype=int)
-            for idx in idxs[: self.n_schools - 1]:
-                jitter = self.rng.uniform([-2.5, -2.5, -1.0], [2.5, 2.5, 0.8])
-                p = wp_arr[idx] + jitter
-                p[2] = np.clip(p[2], self.min_z + 0.4, self.max_z - 0.5)
-                anchors.append(p)
-        else:
-            for k in range(1, self.n_schools):
-                ang = yaw_rad + self.rng.uniform(-0.9, 0.9) + (k - 1) * 0.65
-                dist = self.rng.uniform(9.0, 18.0)
-                p = start_xyz + np.array([dist * np.cos(ang), dist * np.sin(ang), self.rng.uniform(-1.5, 1.0)])
-                p[2] = np.clip(p[2], self.min_z + 0.4, self.max_z - 0.5)
-                anchors.append(p)
-
-        self.school_anchors = np.asarray(anchors[: self.n_schools], dtype=np.float64)
-        self.school_orbit_r = self.rng.uniform(2.2, 4.5, size=self.n_schools)
-        self.school_orbit_w = self.rng.uniform(0.14, 0.28, size=self.n_schools) * self.rng.choice([-1.0, 1.0], size=self.n_schools)
-        self.school_phase = self.rng.uniform(0.0, 2 * np.pi, size=self.n_schools)
-        self.school_species = [species_pool[k % len(species_pool)] for k in range(self.n_schools)]
-
-        for i in range(self.n_fish):
-            k = i % self.n_schools
-            self.fish_school[i] = k
-            sp = FISH_SPECIES[self.school_species[k]]
-            self.length[i] = self.rng.uniform(*sp["len_range"])
-            self.h_ratio[i] = sp["h_ratio"] * self.rng.uniform(0.92, 1.08)
-            self.w_ratio[i] = sp["w_ratio"] * self.rng.uniform(0.92, 1.08)
-            self.base_speed[i] = self.rng.uniform(0.45, 0.90)
-            self.tail_phase[i] = self.rng.uniform(0.0, 2 * np.pi)
-            self.tail_freq[i] = 10.0 + 12.0 * self.base_speed[i]
-
-            tint = self.rng.uniform(0.90, 1.10, size=3).astype(np.float32)
-            self.back_col[i] = np.clip(sp["back"] * tint, 0, 255)
-            self.belly_col[i] = np.clip(sp["belly"] * tint, 0, 255)
-            self.fin_col[i] = np.clip(sp["fin"] * tint, 0, 255)
-            self.stripe_col[i] = np.clip(sp["stripe"] * tint, 0, 255)
-            self.has_stripe[i] = (self.school_species[k] in ("sardine", "reef_gold", "snapper"))
-
-            offset = self.rng.normal([0.0, 0.0, 0.0], [1.4, 1.4, 0.45])
-            self.pos[i] = self.school_anchors[k] + offset
-            self.pos[i, 2] = np.clip(self.pos[i, 2], self.min_z, self.max_z)
-            h0 = self.rng.uniform(0.0, 2 * np.pi)
-            self.vel[i] = self.base_speed[i] * np.array([np.cos(h0), np.sin(h0), self.rng.uniform(-0.08, 0.08)])
-
-        self.configured = True
-
-    def step(self, dt, auv_pose=None):
-        """Advance 3D boids schooling dynamics by dt seconds."""
-        if not self.configured or dt <= 0:
-            return
-        self.t_sim += dt
-
-        auv_pos = None
-        auv_fwd = None
-        if auv_pose is not None:
-            auv_pos = np.asarray(auv_pose[:3, 3], dtype=np.float64)
-            auv_fwd = np.asarray(auv_pose[:3, 0], dtype=np.float64)
-
-        # In manual mode, softly recycle schools that fall far behind the AUV
-        if self.manual_recycle and auv_pos is not None:
-            for k in range(self.n_schools):
-                if np.linalg.norm(self.school_anchors[k] - auv_pos) > 32.0:
-                    ang = np.arctan2(auv_fwd[1], auv_fwd[0]) + self.rng.uniform(-0.7, 0.7)
-                    dist = self.rng.uniform(16.0, 22.0)
-                    new_a = auv_pos + np.array([dist * np.cos(ang), dist * np.sin(ang), self.rng.uniform(-1.0, 0.8)])
-                    new_a[2] = np.clip(new_a[2], self.min_z + 0.4, self.max_z - 0.5)
-                    delta = new_a - self.school_anchors[k]
-                    self.school_anchors[k] = new_a
-                    mask_k = (self.fish_school == k)
-                    self.pos[mask_k] += delta
-                    self.pos[mask_k, 2] = np.clip(self.pos[mask_k, 2], self.min_z, self.max_z)
-
-        # Moving patrol attractors per school
-        ang_s = self.school_phase + self.school_orbit_w * self.t_sim
-        targets = self.school_anchors.copy()
-        targets[:, 0] += self.school_orbit_r * np.cos(ang_s)
-        targets[:, 1] += self.school_orbit_r * np.sin(ang_s)
-        targets[:, 2] += 0.45 * np.sin(0.6 * ang_s)
-        targets[:, 2] = np.clip(targets[:, 2], self.min_z + 0.3, self.max_z - 0.3)
-
-        # Smooth random wander
-        self.wander = 0.94 * self.wander + self.rng.normal(0.0, 0.35, size=(self.n_fish, 3)) * np.sqrt(dt)
-
-        # Compute per-school centroids & mean velocities
-        accel = np.zeros_like(self.vel)
-        for k in range(self.n_schools):
-            m = (self.fish_school == k)
-            if not np.any(m):
-                continue
-            pts = self.pos[m]
-            vels = self.vel[m]
-            centroid = np.mean(pts, axis=0)
-            mean_vel = np.mean(vels, axis=0)
-
-            # Attraction to patrol target + school cohesion + alignment
-            accel[m] += 0.65 * (targets[k] - pts) + 0.35 * (centroid - pts) + 0.45 * (mean_vel - vels)
-
-            # Pairwise separation within school
-            if len(pts) > 1:
-                diff = pts[:, None, :] - pts[None, :, :]
-                dist2 = np.sum(diff ** 2, axis=-1) + 1e-6
-                close = (dist2 < 0.72 ** 2) & (dist2 > 1e-5)
-                sep = np.sum(diff * (close[..., None] / dist2[..., None]), axis=1)
-                accel[m] += 0.55 * sep
-
-        # Mild AUV avoidance so fish veer around the vehicle instead of clipping the lens
-        if auv_pos is not None:
-            d_auv = self.pos - auv_pos[None, :]
-            dist_auv = np.linalg.norm(d_auv, axis=1)
-            near = dist_auv < 2.3
-            if np.any(near):
-                push = d_auv[near] / np.maximum(dist_auv[near, None], 0.15)
-                accel[near] += push * (2.6 * (2.3 - dist_auv[near, None]))
-
-        # Vertical water-column bounds
-        low = self.pos[:, 2] < (self.min_z + 0.4)
-        high = self.pos[:, 2] > (self.max_z - 0.4)
-        accel[low, 2] += 1.8 * ((self.min_z + 0.4) - self.pos[low, 2])
-        accel[high, 2] -= 1.8 * (self.pos[high, 2] - (self.max_z - 0.4))
-
-        accel += self.wander
-        self.vel += accel * dt
-
-        # Clamp vertical pitch & cruising speed
-        horiz = np.hypot(self.vel[:, 0], self.vel[:, 1])
-        self.vel[:, 2] = np.clip(self.vel[:, 2], -0.35 * horiz, 0.35 * horiz)
-        spd = np.linalg.norm(self.vel, axis=1, keepdims=True)
-        desired = self.base_speed[:, None]
-        self.vel = self.vel / np.maximum(spd, 1e-6) * np.clip(spd, 0.75 * desired, 1.35 * desired)
-
-        self.pos += self.vel * dt
-        self.pos[:, 2] = np.clip(self.pos[:, 2], self.min_z, self.max_z)
-        self.tail_phase = (self.tail_phase + self.tail_freq * dt) % (2.0 * np.pi)
-
-    def _world_to_cam_basis(self, pose):
-        """Return camera origin in world space and R_cam_world (rows = cam x/right, y/down, z/fwd)."""
-        T = np.asarray(pose, dtype=np.float64)
-        R_frd_world = T[:3, :3]  # cols: forward, right, down in world
-        O_agent_w = T[:3, 3]
-        O_cam_w = O_agent_w + R_frd_world @ self.cam_loc_frd
-
-        ct, st = np.cos(self.tilt_rad), np.sin(self.tilt_rad)
-        # Rows express camera axes [right, down, optical] in agent FRD coords
-        R_cam_frd = np.array([
-            [0.0, 1.0, 0.0],
-            [-st, 0.0, ct],
-            [ct,  0.0, st],
-        ], dtype=np.float64)
-        R_cam_world = R_cam_frd @ R_frd_world.T
-        return O_cam_w, R_cam_world
-
-    @staticmethod
-    def _fish_world_axes(vel_vec):
-        """Orthonormal local fish basis columns in world space: [forward, right, dorsal_up]."""
-        fwd = vel_vec / max(np.linalg.norm(vel_vec), 1e-6)
-        world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        right = np.cross(fwd, world_up)
-        rn = np.linalg.norm(right)
-        if rn < 1e-5:
-            right = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        else:
-            right /= rn
-        up = np.cross(right, fwd)
-        up /= max(np.linalg.norm(up), 1e-6)
-        return np.column_stack([fwd, right, up])
-
-    def render(self, rgb_raw, depth_raw, sonar_raw, pose, turbidity="clean", lighting="noon", water_color="coastal"):
-        """Overlay the 3D fish school onto RGB, depth map, and imaging sonar."""
-        if not self.configured:
-            return rgb_raw, depth_raw, sonar_raw
-
-        rgb_out = rgb_raw.copy()
-        depth_out = depth_raw.astype(np.float32).copy()
-        sonar_out = sonar_raw.astype(np.float32).copy()
-        depth_bg = depth_raw.astype(np.float32)
-
-        O_cam_w, R_cam_world = self._world_to_cam_basis(pose)
-
-        # Underwater fog & lighting parameters aligned with TURBIDITY_PRESETS / LIGHTING_PRESETS
-        fog_depth_eff = {"clean": 19.0, "moderate": 10.5, "turbid": 6.0, "murky": 3.6}[turbidity]
-        light_gain = {"noon": 1.00, "morning": 0.82, "dusk": 0.45, "night": 0.10}[lighting]
-        water_col_rgb = (
-            0.55 * np.array(TURBIDITY_PRESETS[turbidity]["color"], dtype=np.float32)
-            + 0.45 * np.array(WATER_COLOR_PRESETS[water_color], dtype=np.float32)
-        ) * 255.0 * max(light_gain, 0.20)
-        sun_dir_cam = R_cam_world @ np.array([0.20, 0.15, 0.97], dtype=np.float64)
-
-        # Transform all fish centers into camera space and sort back-to-front (painter's order)
-        P_cam_all = (self.pos - O_cam_w[None, :]) @ R_cam_world.T
-        order = np.argsort(-P_cam_all[:, 2])
-
-        for idx in order:
-            pc = P_cam_all[idx]
-            zc = pc[2]
-            L = self.length[idx]
-            H_f = L * self.h_ratio[idx]
-            W_f = L * self.w_ratio[idx]
-
-            # ------------------------------------------------------------------
-            # 1) Camera RGB + Ground-Truth Depth Projection
-            # ------------------------------------------------------------------
-            if 0.40 < zc < 26.0:
-                u_c = self.W * 0.5 + self.f * (pc[0] / zc)
-                v_c = self.H * 0.5 + self.f * (pc[1] / zc)
-                rad_px = int(np.ceil(self.f * (0.78 * L) / max(zc - 0.5 * L, 0.25))) + 2
-
-                u0 = max(0, int(np.floor(u_c)) - rad_px)
-                u1 = min(self.W, int(np.ceil(u_c)) + rad_px + 1)
-                v0 = max(0, int(np.floor(v_c)) - rad_px)
-                v1 = min(self.H, int(np.ceil(v_c)) + rad_px + 1)
-
-                if (u1 - u0) >= 2 and (v1 - v0) >= 2:
-                    R_fish_w = self._fish_world_axes(self.vel[idx])
-                    R_fish_cam = R_cam_world @ R_fish_w  # cols: fish fwd, right, up in cam frame
-                    R_cf = R_fish_cam.T                  # cam -> fish local
-
-                    vv, uu = np.mgrid[v0:v1, u0:u1]
-                    xn = (uu - self.W * 0.5) / self.f
-                    yn = (vv - self.H * 0.5) / self.f
-                    # Camera rays d_cam = [xn, yn, 1] -> P_cam = t * d_cam (t = planar z_cam)
-                    d_cam = np.stack([xn, yn, np.ones_like(xn)], axis=-1)
-                    d_fish = d_cam @ R_cf.T
-                    o_fish = R_cf @ (-pc)
-
-                    # Fusiform body ellipsoid centered at lx = +0.05*L
-                    a, b, c = 0.42 * L, 0.50 * W_f, 0.50 * H_f
-                    ox_s = (o_fish[0] - 0.05 * L) / a
-                    oy_s = o_fish[1] / b
-                    oz_s = o_fish[2] / c
-                    dx_s = d_fish[..., 0] / a
-                    dy_s = d_fish[..., 1] / b
-                    dz_s = d_fish[..., 2] / c
-
-                    qa = dx_s ** 2 + dy_s ** 2 + dz_s ** 2
-                    qb = 2.0 * (ox_s * dx_s + oy_s * dy_s + oz_s * dz_s)
-                    qc = ox_s ** 2 + oy_s ** 2 + oz_s ** 2 - 1.0
-                    disc = qb ** 2 - 4.0 * qa * qc
-
-                    body_hit = disc > 0.0
-                    t_body = np.full(vv.shape, np.inf, dtype=np.float32)
-                    if np.any(body_hit):
-                        sqrt_d = np.sqrt(np.maximum(disc, 0.0))
-                        t0 = (-qb - sqrt_d) / (2.0 * qa)
-                        valid_b = body_hit & (t0 > 0.35)
-                        t_body = np.where(valid_b, t0.astype(np.float32), np.inf)
-
-                    # Caudal (forked tail) + dorsal fins on the undulating sagittal plane
-                    t_fin = np.full(vv.shape, np.inf, dtype=np.float32)
-                    tail_sway = 0.075 * L * np.sin(self.tail_phase[idx])
-                    dy_f = d_fish[..., 1]
-                    plane_ok = np.abs(dy_f) > 0.04
-                    is_tail = np.zeros(vv.shape, dtype=bool)
-                    is_dorsal = np.zeros(vv.shape, dtype=bool)
-
-                    if np.any(plane_ok):
-                        tp = np.where(plane_ok, (-o_fish[1] + 0.5 * tail_sway) / np.where(plane_ok, dy_f, 1.0), np.inf)
-                        tp_safe = np.where(plane_ok, tp, 0.0)
-                        lx_p = o_fish[0] + tp_safe * d_fish[..., 0]
-                        lz_p = o_fish[2] + tp_safe * d_fish[..., 2]
-                        # Tail fin: peduncle (-0.33*L) flaring to forked trailing edge (-0.58*L)
-                        in_tail_x = (tp > 0.35) & (lx_p >= -0.58 * L) & (lx_p <= -0.32 * L)
-                        frac = np.clip((-0.32 * L - lx_p) / (0.26 * L), 0.0, 1.0)
-                        half_span = (0.14 * H_f) + (0.64 * H_f) * frac
-                        fork_cut = (0.34 * H_f) * np.maximum(0.0, (frac - 0.38) / 0.62)
-                        is_tail = plane_ok & in_tail_x & (np.abs(lz_p) <= half_span) & (np.abs(lz_p) >= fork_cut)
-
-                        # Dorsal fin along the upper back
-                        in_dors_x = (tp > 0.35) & (lx_p >= -0.18 * L) & (lx_p <= 0.14 * L)
-                        dors_top = 0.50 * H_f + 0.38 * H_f * (1.0 - np.abs(lx_p + 0.02 * L) / (0.18 * L))
-                        is_dorsal = plane_ok & in_dors_x & (lz_p >= 0.35 * H_f) & (lz_p <= dors_top)
-
-                        fin_mask = is_tail | is_dorsal
-                        t_fin = np.where(fin_mask, tp.astype(np.float32), np.inf)
-
-                    z_fish = np.minimum(t_body, t_fin)
-                    vis = np.isfinite(z_fish) & (z_fish < depth_out[v0:v1, u0:u1]) & (z_fish < depth_bg[v0:v1, u0:u1])
-
-                    if np.any(vis):
-                        use_body = vis & (t_body <= t_fin)
-                        use_fin = vis & ~use_body
-
-                        # Compute local surface coords & shading only on visible pixels (no inf/nan ops)
-                        px_col = np.zeros((*vv.shape, 3), dtype=np.float32)
-
-                        if np.any(use_body):
-                            tb_v = t_body[use_body]
-                            df_v = d_fish[use_body]
-                            lx_b = o_fish[0] + tb_v * df_v[:, 0]
-                            ly_b = o_fish[1] + tb_v * df_v[:, 1]
-                            lz_b = o_fish[2] + tb_v * df_v[:, 2]
-
-                            nx_f = (lx_b - 0.05 * L) / (a * a)
-                            ny_f = ly_b / (b * b)
-                            nz_f = lz_b / (c * c)
-                            n_len = np.sqrt(nx_f ** 2 + ny_f ** 2 + nz_f ** 2) + 1e-6
-                            n_fish = np.stack([nx_f / n_len, ny_f / n_len, nz_f / n_len], axis=-1)
-                            n_cam = n_fish @ R_fish_cam.T
-                            ndotl = np.clip(n_cam @ sun_dir_cam, 0.0, 1.0)
-                            shade = (0.35 + 0.65 * ndotl)[:, None]
-
-                            # Counter-shading (dorsal dark -> belly silver)
-                            vert_t = np.clip((lz_b / H_f) + 0.5, 0.0, 1.0)[:, None]
-                            body_rgb = self.belly_col[idx] * (1.0 - vert_t) + self.back_col[idx] * vert_t
-
-                            if self.has_stripe[idx]:
-                                stripe_w = np.exp(-((lz_b - 0.02 * H_f) / (0.14 * H_f)) ** 2)[:, None]
-                                body_rgb = body_rgb * (1.0 - 0.45 * stripe_w) + self.stripe_col[idx] * (0.45 * stripe_w)
-
-                            # Eye spot near head
-                            eye_d2 = ((lx_b - 0.30 * L) / (0.045 * L)) ** 2 + ((lz_b - 0.14 * H_f) / (0.14 * H_f)) ** 2
-                            is_iris = eye_d2 < 1.3
-                            is_pupil = eye_d2 < 0.45
-                            body_rgb[is_iris] = np.array([215.0, 210.0, 185.0], dtype=np.float32)
-                            body_rgb[is_pupil] = np.array([15.0, 18.0, 22.0], dtype=np.float32)
-
-                            px_col[use_body] = body_rgb * shade
-
-                        if np.any(use_fin):
-                            fin_shade = 0.78 if lighting != "night" else 0.30
-                            px_col[use_fin] = self.fin_col[idx] * fin_shade
-
-                        # Apply lighting + night flashlight cone + underwater turbidity fog
-                        local_gain = np.full(vv.shape, light_gain, dtype=np.float32)
-                        if lighting == "night":
-                            r_ang = np.hypot(xn, yn)
-                            cone = np.exp(-(r_ang / 0.45) ** 2) * np.exp(-z_fish / 12.0)
-                            local_gain = np.clip(local_gain + 0.90 * cone, 0.05, 1.0)
-
-                        lit_rgb = px_col * local_gain[..., None]
-                        fog_f = (1.0 - np.exp(-np.where(vis, z_fish, 0.0) / fog_depth_eff))[..., None]
-                        final_rgb = lit_rgb * (1.0 - fog_f) + water_col_rgb * fog_f
-
-                        # Smooth 1px silhouette coverage for RGB, exact depth update
-                        alpha = np.where(use_body, 1.0, np.where(use_fin, 0.85, 0.0)).astype(np.float32)[..., None]
-                        bg_patch = rgb_out[v0:v1, u0:u1].astype(np.float32)
-                        rgb_out[v0:v1, u0:u1] = np.clip(final_rgb * alpha + bg_patch * (1.0 - alpha), 0, 255).astype(np.uint8)
-                        depth_out[v0:v1, u0:u1] = np.where(vis, z_fish, depth_out[v0:v1, u0:u1])
-
-            # ------------------------------------------------------------------
-            # 2) Imaging Sonar Acoustic Return Projection
-            # ------------------------------------------------------------------
-            ps = self.R_sonar_cam @ (pc - self.sonar_t_cam)
-            r_center = float(np.linalg.norm(ps))
-            if self.r_min <= r_center <= self.r_max:
-                az_c = float(np.degrees(np.arctan2(ps[0], ps[2])))
-                el_c = float(np.degrees(np.arctan2(ps[1], np.hypot(ps[0], ps[2]))))
-                if abs(az_c) <= self.az_deg * 0.5 and abs(el_c) <= self.el_deg * 0.5:
-                    # Occlusion check against camera depth when inside camera FOV
-                    occluded = False
-                    if pc[2] > 0.3:
-                        uc = int(round(self.W * 0.5 + self.f * (pc[0] / pc[2])))
-                        vc = int(round(self.H * 0.5 + self.f * (pc[1] / pc[2])))
-                        if 0 <= uc < self.W and 0 <= vc < self.H:
-                            if depth_bg[vc, uc] + 0.25 < pc[2]:
-                                occluded = True
-                    if occluded:
-                        continue
-
-                    R_fish_w = self._fish_world_axes(self.vel[idx])
-                    fwd_sonar = self.R_sonar_cam @ (R_cam_world @ R_fish_w[:, 0])
-                    view_dir = ps / max(r_center, 1e-6)
-                    # Broadside aspect yields stronger swim-bladder backscatter than head/tail-on
-                    broadside = float(np.sqrt(max(0.0, 1.0 - np.dot(fwd_sonar, view_dir) ** 2)))
-                    base_strength = (0.11 + 0.14 * broadside) * (0.75 + 0.55 * (L / 0.35)) * np.exp(-0.02 * r_center)
-
-                    # Scatter points along body length (swim bladder centered slightly forward at +0.08*L)
-                    offsets_s = np.array([-0.40, -0.20, 0.00, 0.15, 0.35], dtype=np.float64)
-                    weights_s = np.array([0.35, 0.65, 0.95, 1.00, 0.55], dtype=np.float32)
-
-                    for s_off, w_s in zip(offsets_s, weights_s):
-                        p_pt = ps + (s_off * L) * fwd_sonar
-                        r_p = float(np.linalg.norm(p_pt))
-                        if not (self.r_min <= r_p <= self.r_max):
-                            continue
-                        az_p = float(np.degrees(np.arctan2(p_pt[0], p_pt[2])))
-                        el_p = float(np.degrees(np.arctan2(p_pt[1], np.hypot(p_pt[0], p_pt[2]))))
-                        if abs(az_p) > self.az_deg * 0.5 or abs(el_p) > self.el_deg * 0.5:
-                            continue
-
-                        row_f = (r_p - self.r_min) / (self.r_max - self.r_min) * (self.n_r - 1)
-                        az_mapped = -az_p if self.flip_az else az_p
-                        col_f = (az_mapped + self.az_deg * 0.5) / self.az_deg * (self.n_az - 1)
-
-                        # Acoustic PSF width in range & azimuth bins
-                        sig_r = 1.35
-                        sig_az = max(1.25, min(3.5, 10.0 / max(r_p, 1.5)))
-                        r0 = max(0, int(np.floor(row_f - 3 * sig_r)))
-                        r1 = min(self.n_r, int(np.ceil(row_f + 3 * sig_r)) + 1)
-                        c0 = max(0, int(np.floor(col_f - 3 * sig_az)))
-                        c1 = min(self.n_az, int(np.ceil(col_f + 3 * sig_az)) + 1)
-                        if r1 <= r0 or c1 <= c0:
-                            continue
-
-                        rr, cc = np.mgrid[r0:r1, c0:c1]
-                        psf = np.exp(-0.5 * (((rr - row_f) / sig_r) ** 2 + ((cc - col_f) / sig_az) ** 2)).astype(np.float32)
-                        speckle = self.rng.uniform(0.85, 1.15, size=psf.shape).astype(np.float32)
-                        echo = np.clip(base_strength * w_s * psf * speckle, 0.0, 0.38)
-                        sonar_out[r0:r1, c0:c1] = np.maximum(sonar_out[r0:r1, c0:c1], echo)
-
-        return rgb_out, depth_out, sonar_out
-
-
-fish_sim = FishSchoolSimulator(
+fish_sim = MarineEcosystemSimulator(
+    with_fish=(args.fish or args.wildlife),
+    with_wildlife=args.wildlife,
     n_fish=args.fish_count,
     n_schools=args.fish_schools,
     seabed_z=-19.1,
     seed=args.fish_seed,
-) if args.fish else None
+) if (args.fish or args.wildlife) else None
 
 
 # ==============================================================================
@@ -1046,8 +541,11 @@ def save_frame():
             "water_color": args.water_color,
             "weather": args.weather,
             "particles": args.particles,
-            "fish": args.fish,
-            "fish_count": args.fish_count if args.fish else 0,
+            "fish": args.fish or args.wildlife,
+            "wildlife": args.wildlife,
+            "fish_count": args.fish_count if (args.fish or args.wildlife) else 0,
+            "current": args.current,
+            "tide_m": args.tide,
         },
     )
     n_saved += 1
@@ -1096,9 +594,12 @@ meta_out["environment"] = {
     "water_color": args.water_color,
     "weather": args.weather,
     "particles": args.particles,
-    "fish": args.fish,
-    "fish_count": args.fish_count if args.fish else 0,
-    "fish_schools": args.fish_schools if args.fish else 0,
+    "fish": args.fish or args.wildlife,
+    "wildlife": args.wildlife,
+    "fish_count": args.fish_count if (args.fish or args.wildlife) else 0,
+    "fish_schools": args.fish_schools if (args.fish or args.wildlife) else 0,
+    "current": args.current,
+    "tide_m": args.tide,
 }
 json.dump(meta_out, open(f"{RUN}/meta.json", "w"), indent=2)
 
@@ -1163,9 +664,9 @@ print("=" * 75)
 print(f"SESSION       : {args.session.upper()}")
 print(f"Altitude      : {args.altitude:.1f} m (start z = {desired_start_z:.1f} m)")
 print(f"Motion        : Speed={SPEED:.1f} m/s | Turn={TURN:.1f}°/s | Leash={LEASH:.1f} m")
-print(f"Environment   : Turbidity={args.turbidity} | Lighting={args.lighting} | Weather={args.weather}")
-print(f"Sonar Range   : {R_MAX:.1f} m | Particles={args.particles} | Fish={args.fish}" +
-      (f" ({args.fish_count} in {args.fish_schools} schools)" if args.fish else ""))
+print(f"Environment   : Turbidity={args.turbidity} | Lighting={args.lighting} | Weather={args.weather} | Current={args.current}")
+print(f"Sonar Range   : {R_MAX:.1f} m | Particles={args.particles} | Fish={args.fish or args.wildlife} | Wildlife={args.wildlife}" +
+      (f" ({args.fish_count} fish in {args.fish_schools} schools)" if (args.fish or args.wildlife) else ""))
 print(f"Output Folder : {RUN}/")
 print("=" * 75)
 
@@ -1214,7 +715,9 @@ with holoocean.make(scenario_cfg=scenario, show_viewport=show) as env:
     if fish_sim is not None:
         settled_yaw = float(np.degrees(np.arctan2(s["PoseSensor"][1, 0], s["PoseSensor"][0, 0])))
         fish_sim.configure_area(settled_xyz, settled_yaw, waypoints=waypoints, session=args.session)
-        print(f"Fish simulator active: {args.fish_count} fish across {args.fish_schools} dynamic schools.")
+        w_cnt = len(fish_sim.wildlife)
+        print(f"Marine ecosystem active: {fish_sim.n_fish} schooling fish across {args.fish_schools} schools" +
+              (f" + {w_cnt} marine wildlife (whales, sharks, dolphins, rays, turtles, octopuses, jellyfish)." if w_cnt else "."))
 
     wp_idx = 0
     auto_save_min_dt = 1.0 / max(args.auto_save_hz, 0.1)
@@ -1279,6 +782,14 @@ with holoocean.make(scenario_cfg=scenario, show_viewport=show) as env:
                 continue
 
         env.act("auv0", target)
+        if CURRENT_PRESETS[args.current] > 0.0 and tick % 15 == 0:
+            c_spd = CURRENT_PRESETS[args.current]
+            t_c = tick * DT
+            env.set_ocean_currents("auv0", [
+                float(c_spd * (0.85 + 0.15 * np.sin(0.4 * t_c))),
+                float(c_spd * (0.52 + 0.15 * np.cos(0.35 * t_c))),
+                float(0.05 * c_spd * np.sin(0.8 * t_c)),
+            ])
         s = env.tick()
         tick += 1
         if fish_sim is not None:

@@ -10,6 +10,7 @@ usage:
     python replay_path.py run_REFERENCE "heavy noise" --sonar-extra '{"AddSigma": 0.3, "MultSigma": 0.3}'
     python replay_path.py session_pier_REFERENCE "turbid dusk" --turbidity turbid --lighting dusk
     python replay_path.py session_pier_REFERENCE "murky night noisy" --turbidity murky --lighting night --sonar-extra heavy
+    python replay_path.py session_pier_REFERENCE "higher" --dz 4 --sonar-extra none      # same route 4 m higher (keep the sonar clean)
 The environment options (--turbidity --lighting --water-color --weather) use exactly the presets of record_sessions.py.
 Without any of them (and with a reference from experiment_3.py) the environment is left untouched.
 options: --every N (use every N-th pose)  --max N  --settle TICKS  --warmup TICKS  --fast  --no-viewport  --force
@@ -131,6 +132,8 @@ def parse():
     ap.add_argument("--lighting", choices=list(LIGHTING_PRESETS), default=None)
     ap.add_argument("--water-color", choices=list(WATER_COLOR_PRESETS), default=None)
     ap.add_argument("--weather", choices=list(WEATHER_PRESETS), default=None)
+    ap.add_argument("--dz", type=float, default=0.0,
+                    help="raise the whole path by this many metres (viewpoint stress test; masks must then come from the run itself)")
     ap.add_argument("--warmup", type=int, default=120, help="ticks to let the environment settle before the first capture")
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--max", type=int, default=None)
@@ -154,6 +157,10 @@ def main():
         sel = sel[:args.max]
     poses = [np.load(ref_files[i])["pose"] for i in sel]
     targets = [(T[:3, 3].copy(), yaw_of(T[:3, :3])) for T in poses]
+    if args.dz:
+        targets = [(p + np.array([0.0, 0.0, args.dz]), y) for p, y in targets]
+        print(f"path raised by {args.dz:g} m: depth maps will differ from the reference, so use this run's own masks "
+              f"(not run@reference) and keep the sonar clean")
     tilts = [math.degrees(math.acos(max(-1.0, min(1.0, -T[2, 2])))) for T in poses]
     if max(tilts) > 2.0:
         print(f"WARNING: some reference poses are tilted up to {max(tilts):.1f} deg; the replay keeps the vehicle level.")
@@ -185,7 +192,7 @@ def main():
     env_settings = {"turbidity": args.turbidity or "clean", "lighting": args.lighting or "noon",
                     "water_color": args.water_color or "coastal", "weather": args.weather or "sunny", "particles": False}
     meta_out["environment"] = env_settings if use_env else None
-    meta_out["condition"] = {"sonar_extra": rig.SONAR_EXTRA, "environment": meta_out["environment"]}
+    meta_out["condition"] = {"sonar_extra": rig.SONAR_EXTRA, "environment": meta_out["environment"], "dz_m": args.dz}
     json.dump(meta_out, open(os.path.join(run, "meta.json"), "w"), indent=2)
     print(f"replaying {len(targets)} poses from {args.reference} -> {run}   (note: {args.note or '-'})")
 
@@ -265,7 +272,7 @@ def main():
             ref_depth = depth_of(np.load(ref_files[sel[n]]))
             cur_depth = s["DepthCam"]["depth"]
             both = (ref_depth > 0.3) & (ref_depth < 50) & (cur_depth > 0.3) & (cur_depth < 50)
-            if both.any():
+            if both.any() and not args.dz:
                 diff = np.abs(ref_depth - cur_depth)[both]
                 depth_med.append(float(np.median(diff))); depth_p95.append(float(np.percentile(diff, 95)))
 

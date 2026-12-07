@@ -118,14 +118,19 @@ def print_table(title, tab):
 def evaluate(model, loader, device, max_depth):
     model.eval()
     meter = Meter()
+    loss_sum, loss_n = 0.0, 0
     for batch in loader:
         batch = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
         with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=(device == "cuda")):
             out = model(batch["rgb"])
         pred = torch.exp(out.float().clamp(-3, 5))
         valid = batch["valid"] & (batch["depth"] <= max_depth)
+        if valid.any():
+            tgt = torch.log(batch["depth"].clamp(min=0.3))
+            loss_sum += float((out.float() - tgt).abs()[valid].mean().item())
+            loss_n += 1
         update_regions(meter, pred, batch, valid)
-    return meter.table()
+    return meter.table(), loss_sum / max(loss_n, 1)
 
 
 # ---------------------------------------------------------------- main
@@ -147,6 +152,14 @@ def parse():
     ap.add_argument("--tol", type=int, default=2)
     ap.add_argument("--max-depth", type=float, default=40.0, help="ignore pixels deeper than this (m)")
     ap.add_argument("--max-per-run", type=int, default=None, help="use at most this many samples per run (quick tests)")
+    ap.add_argument("--best-metric", default="val_loss", choices=["val_loss", "val_absrel", "val_rmse_m", "val_delta1"],
+                    help="validation metric used to save best.pt (default: val_loss)")
+    ap.add_argument("--save-every", type=int, default=5,
+                    help="save periodic checkpoint epoch_XXX.pt every N epochs (0 to disable, default: 5)")
+    ap.add_argument("--patience", type=int, default=10,
+                    help="early stopping patience in epochs without validation improvement (0 to disable, default: 10)")
+    ap.add_argument("--min-delta", type=float, default=0.0,
+                    help="minimum validation metric improvement to reset early stopping counter (default: 0.0)")
     ap.add_argument("--seed", type=int, default=0)
     return ap.parse_args()
 
@@ -172,8 +185,9 @@ def main():
         results = {}
         for name, specs in (("val", args.val), ("test", args.test)):
             if specs:
-                results[name] = evaluate(model, make_loader(specs, args, False), device, args.max_depth)
-                print_table(f"{name}: {' '.join(specs)}", results[name])
+                tab, eval_loss = evaluate(model, make_loader(specs, args, False), device, args.max_depth)
+                results[name] = tab
+                print_table(f"{name}: {' '.join(specs)} (l1_log_loss={eval_loss:.4f})", results[name])
         json.dump(results, open(os.path.join(args.out, "results.json"), "w"), indent=2)
         return
 
@@ -188,7 +202,9 @@ def main():
     total_steps = max(1, args.epochs * len(train_loader))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps)
 
-    history, best = [], float("inf")
+    higher_better = (val_loader is not None and args.best_metric == "val_delta1")
+    history, best = [], (-float("inf") if higher_better else float("inf"))
+    no_improve = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         t0, run_loss, n_batches = time.time(), 0.0, 0
@@ -208,30 +224,45 @@ def main():
             run_loss += loss.item(); n_batches += 1
         rec = {"epoch": epoch, "train_loss": run_loss / max(n_batches, 1), "seconds": time.time() - t0}
         if val_loader:
-            tab = evaluate(model, val_loader, device, args.max_depth)
+            tab, val_loss = evaluate(model, val_loader, device, args.max_depth)
+            rec["val_loss"] = val_loss
             rec["val_absrel"] = tab["all valid pixels"]["absrel"]
             rec["val_rmse_m"] = tab["all valid pixels"]["rmse_m"]
-            score = rec["val_absrel"]
+            rec["val_delta1"] = tab["all valid pixels"]["delta1"]
+            score = rec[args.best_metric]
+            metric_used = args.best_metric
         else:
             score = rec["train_loss"]
+            metric_used = "train_loss"
+        is_best = (score > best + args.min_delta) if higher_better else (score < best - args.min_delta)
         history.append(rec)
-        print("  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items()))
+        print("  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items())
+              + ("  *best" if is_best else ""))
         ck = {"model": model.state_dict(), "encoder": args.encoder, "size": list(args.size),
-              "max_depth": args.max_depth, "epoch": epoch}
+              "max_depth": args.max_depth, "epoch": epoch, "metric": metric_used, "score": float(score)}
         torch.save(ck, os.path.join(args.out, "last.pt"))
-        if score < best:
+        if is_best:
             best = score
+            no_improve = 0
             torch.save(ck, os.path.join(args.out, "best.pt"))
+        else:
+            no_improve += 1
+        if args.save_every > 0 and epoch % args.save_every == 0:
+            torch.save(ck, os.path.join(args.out, f"epoch_{epoch:03d}.pt"))
         json.dump(history, open(os.path.join(args.out, "history.json"), "w"), indent=2)
+        if val_loader is not None and args.patience > 0 and no_improve >= args.patience:
+            print(f"Early stopping at epoch {epoch}: {metric_used} did not improve for {args.patience} consecutive epochs.")
+            break
 
     ck = torch.load(os.path.join(args.out, "best.pt"), map_location=device)
     model.load_state_dict(ck["model"])
-    print(f"\nbest checkpoint from epoch {ck['epoch']}")
+    print(f"\nbest checkpoint from epoch {ck['epoch']} ({ck.get('metric', 'score')}={ck.get('score', float('nan')):.4f})")
     results = {}
     for name, specs in (("val", args.val), ("test", args.test)):
         if specs:
-            results[name] = evaluate(model, make_loader(specs, args, False), device, args.max_depth)
-            print_table(f"{name}: {' '.join(specs)}", results[name])
+            tab, eval_loss = evaluate(model, make_loader(specs, args, False), device, args.max_depth)
+            results[name] = tab
+            print_table(f"{name}: {' '.join(specs)} (l1_log_loss={eval_loss:.4f})", results[name])
     json.dump(results, open(os.path.join(args.out, "results.json"), "w"), indent=2)
     print(f"\nsaved {args.out}/best.pt, last.pt, history.json, results.json")
 

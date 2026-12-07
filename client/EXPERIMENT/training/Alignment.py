@@ -21,6 +21,13 @@ import argparse
 import functools
 import json
 import os
+import sys
+
+_EXP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _sub in ("training", "inspection", "recording"):
+    _p = os.path.join(_EXP_ROOT, _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 
