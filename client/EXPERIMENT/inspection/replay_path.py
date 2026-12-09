@@ -13,7 +13,7 @@ usage:
     python replay_path.py session_pier_REFERENCE "higher" --dz 4 --sonar-extra none      # same route 4 m higher (keep the sonar clean)
 The environment options (--turbidity --lighting --water-color --weather) use exactly the presets of record_sessions.py.
 Without any of them (and with a reference from experiment_3.py) the environment is left untouched.
-options: --every N (use every N-th pose)  --max N  --settle TICKS  --warmup TICKS  --fast  --no-viewport  --force
+options: --every N (use every N-th pose)  --max N  --settle TICKS  --warmup TICKS  --out DIR  --fast  --no-viewport  --force
 
 rig.py must match the reference run (tilt, sonar beam, ...). The script checks this and refuses otherwise.
 """
@@ -21,12 +21,15 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 
 import numpy as np
 
 import holoocean
-import rig
+# Add EXPERIMENT to the import path so the sibling recording directory is importable.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from recording import rig
 from run_io import depth_of, list_samples
 
 SENSORS = ("FrontCamera", "DepthCam", "ImagingSonar")
@@ -142,6 +145,7 @@ def parse():
     ap.add_argument("--tol-yaw", type=float, default=1.0, help="accepted yaw error (deg)")
     ap.add_argument("--fast", action="store_true", help="try to run faster than real time")
     ap.add_argument("--no-viewport", action="store_true")
+    ap.add_argument("--out", default=None, help="output folder (created if not present; default: run_<timestamp>_replay)")
     ap.add_argument("--force", action="store_true", help="continue even if rig.py differs from the reference run")
     return ap.parse_args()
 
@@ -182,7 +186,7 @@ def main():
     agent_def = rig.apply(scenario)
     agent_name = agent_def["agent_name"]
 
-    run = time.strftime("run_%Y%m%d_%H%M%S") + "_replay"
+    run = args.out or (time.strftime("run_%Y%m%d_%H%M%S") + "_replay")
     os.makedirs(run, exist_ok=True)
     meta_out = rig.meta()
     meta_out["note"] = args.note
