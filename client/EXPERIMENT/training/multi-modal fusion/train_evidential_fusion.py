@@ -179,7 +179,13 @@ def load_pretrained_backbones(rgb_ckpt, sonar_ckpt, device):
 def evaluate(model, loader, device, args):
     model.eval()
     meter = Meter()
-    loss_sum, mix_sum, l1_sum, w_beam_sum, w_out_sum, n_batches = 0.0, 0.0, 0.0, 0.0, 0.0, 0
+    sums = {
+        "loss": 0.0, "mix_nll": 0.0, "aux_nll": 0.0, "reg": 0.0, "l1_mix": 0.0,
+        "rgb_nll": 0.0, "son_nll": 0.0, "rgb_reg": 0.0, "son_reg": 0.0,
+        "ua_rgb": 0.0, "ua_son": 0.0, "ue_rgb": 0.0, "ue_son": 0.0,
+        "w_son_echo": 0.0, "w_son_out": 0.0,
+    }
+    n_batches, n_echo, n_out = 0, 0, 0
 
     for batch in loader:
         batch = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
@@ -197,9 +203,13 @@ def evaluate(model, loader, device, args):
                 lambda_r=args.lambda_r,
                 l1_weight=args.l1_weight,
             )
-            loss_sum += float(loss.item())
-            mix_sum += stats["mix_nll"]
-            l1_sum += stats["l1_mix"]
+            sums["loss"] += float(loss.item())
+            for k in ("mix_nll", "aux_nll", "reg", "l1_mix", "rgb_nll", "son_nll", "rgb_reg", "son_reg"):
+                sums[k] += stats[k]
+            sums["ua_rgb"] += float(fout["ua"][:, 0][valid].mean().item())
+            sums["ua_son"] += float(fout["ua"][:, 1][valid].mean().item())
+            sums["ue_rgb"] += float(fout["ue"][:, 0][valid].mean().item())
+            sums["ue_son"] += float(fout["ue"][:, 1][valid].mean().item())
             n_batches += 1
 
             # Track average sonar mixture weight inside beam vs outside beam
@@ -207,21 +217,134 @@ def evaluate(model, loader, device, args):
             ib_e = batch["supported"] & valid
             ob = valid & ~batch["in_beam"]
             if ib_e.any():
-                w_beam_sum += float(w_son[ib_e].mean().item())
+                sums["w_son_echo"] += float(w_son[ib_e].mean().item())
+                n_echo += 1
             if ob.any():
-                w_out_sum += float(w_son[ob].mean().item())
+                sums["w_son_out"] += float(w_son[ob].mean().item())
+                n_out += 1
 
         pred = torch.exp(fout["gamma_mix"].float().clamp(-3.0, 5.0))
         update_regions(meter, pred, batch, valid)
 
     n_b = max(n_batches, 1)
     return meter.table(), {
-        "val_loss": loss_sum / n_b,
-        "val_mix_nll": mix_sum / n_b,
-        "val_l1_mix": l1_sum / n_b,
-        "w_sonar_echo": w_beam_sum / n_b,
-        "w_sonar_out": w_out_sum / n_b,
+        "val_loss": sums["loss"] / n_b,
+        "val_mix_nll": sums["mix_nll"] / n_b,
+        "val_aux_nll": sums["aux_nll"] / n_b,
+        "val_reg": sums["reg"] / n_b,
+        "val_l1_mix": sums["l1_mix"] / n_b,
+        "val_rgb_nll": sums["rgb_nll"] / n_b,
+        "val_son_nll": sums["son_nll"] / n_b,
+        "val_rgb_reg": sums["rgb_reg"] / n_b,
+        "val_son_reg": sums["son_reg"] / n_b,
+        "ua_rgb": sums["ua_rgb"] / n_b,
+        "ua_son": sums["ua_son"] / n_b,
+        "ue_rgb": sums["ue_rgb"] / n_b,
+        "ue_son": sums["ue_son"] / n_b,
+        "w_sonar_echo": sums["w_son_echo"] / max(n_echo, 1),
+        "w_sonar_out": sums["w_son_out"] / max(n_out, 1),
     }
+
+
+def save_diagnostic_plots(history, out_dir, best_epoch=None):
+    """Save per-term loss curves (diagnostics.png) and Dirichlet/uncertainty plots (dirichlet_params.png)."""
+    if not history:
+        return
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    epochs = [h["epoch"] for h in history]
+
+    def _plot_if_present(ax, key, label, **kw):
+        vals = [h.get(key) for h in history]
+        if any(v is not None for v in vals):
+            pts = [(e, v) for e, v in zip(epochs, vals) if v is not None]
+            ax.plot([p[0] for p in pts], [p[1] for p in pts], label=label, **kw)
+
+    # 1. Losses & Validation Depth Metrics
+    fig, axs = plt.subplots(2, 2, figsize=(13, 9))
+    _plot_if_present(axs[0, 0], "train_loss", "train_loss", lw=2)
+    _plot_if_present(axs[0, 0], "val_loss", "val_loss", lw=2)
+    _plot_if_present(axs[0, 0], "train_mix_nll", "train_mix_nll", ls="--")
+    _plot_if_present(axs[0, 0], "val_mix_nll", "val_mix_nll", ls="--")
+    axs[0, 0].set_title("Total & Mixture NLL Loss")
+    axs[0, 0].set_xlabel("Epoch"); axs[0, 0].set_ylabel("Loss")
+    axs[0, 0].grid(True, alpha=0.3); axs[0, 0].legend(fontsize=8)
+
+    _plot_if_present(axs[0, 1], "train_rgb_nll", "train_rgb_nll", lw=2)
+    _plot_if_present(axs[0, 1], "val_rgb_nll", "val_rgb_nll", lw=2)
+    _plot_if_present(axs[0, 1], "train_son_nll", "train_son_nll", ls="--", lw=2)
+    _plot_if_present(axs[0, 1], "val_son_nll", "val_son_nll", ls="--", lw=2)
+    axs[0, 1].set_title("Individual Modality NLLs (RGB vs Sonar)")
+    axs[0, 1].set_xlabel("Epoch"); axs[0, 1].set_ylabel("NLL")
+    axs[0, 1].grid(True, alpha=0.3); axs[0, 1].legend(fontsize=8)
+
+    _plot_if_present(axs[1, 0], "train_reg", "train_reg", lw=2)
+    _plot_if_present(axs[1, 0], "val_reg", "val_reg", lw=2)
+    _plot_if_present(axs[1, 0], "train_rgb_reg", "train_rgb_reg", ls=":")
+    _plot_if_present(axs[1, 0], "train_son_reg", "train_son_reg", ls=":")
+    _plot_if_present(axs[1, 0], "train_l1_mix", "train_l1_mix", ls="--")
+    _plot_if_present(axs[1, 0], "val_l1_mix", "val_l1_mix", ls="--")
+    axs[1, 0].set_title("Evidence Regularization & Fused L1")
+    axs[1, 0].set_xlabel("Epoch"); axs[1, 0].set_ylabel("Value")
+    axs[1, 0].grid(True, alpha=0.3); axs[1, 0].legend(fontsize=8)
+
+    _plot_if_present(axs[1, 1], "val_absrel", "val_absrel (lower better)", color="tab:red", lw=2)
+    _plot_if_present(axs[1, 1], "val_delta1", "val_delta1 (higher better)", color="tab:green", lw=2)
+    if best_epoch is not None:
+        axs[1, 1].axvline(best_epoch, color="k", ls=":", lw=1.2, label=f"best epoch ({best_epoch})")
+    axs[1, 1].set_title("Validation Depth Metrics")
+    axs[1, 1].set_xlabel("Epoch"); axs[1, 1].set_ylabel("Metric")
+    axs[1, 1].grid(True, alpha=0.3)
+    ax_r = axs[1, 1].twinx()
+    _plot_if_present(ax_r, "val_rmse_m", "val_rmse (m)", color="tab:blue", ls="--", lw=1.6)
+    ax_r.set_ylabel("RMSE (m)", color="tab:blue")
+    h1, l1 = axs[1, 1].get_legend_handles_labels()
+    h2, l2 = ax_r.get_legend_handles_labels()
+    if h1 or h2:
+        axs[1, 1].legend(h1 + h2, l1 + l2, fontsize=8, loc="best")
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "diagnostics.png"), dpi=130)
+    plt.close(fig)
+
+    # 2. Learnable Dirichlet Parameters, Uncertainties & Region Weights
+    fig2, axs2 = plt.subplots(2, 2, figsize=(13, 9))
+    _plot_if_present(axs2[0, 0], "lambda_a", "lambda_a (aleatoric weight)", lw=2)
+    _plot_if_present(axs2[0, 0], "lambda_e", "lambda_e (epistemic weight)", lw=2)
+    _plot_if_present(axs2[0, 0], "bias_son_rgb", "bias_son_rgb (log-norm offset)", ls="--", lw=2)
+    axs2[0, 0].set_title("Learnable Dirichlet Reliability Parameters")
+    axs2[0, 0].set_xlabel("Epoch"); axs2[0, 0].set_ylabel("Parameter Value")
+    axs2[0, 0].grid(True, alpha=0.3); axs2[0, 0].legend(fontsize=8)
+
+    _plot_if_present(axs2[0, 1], "ua_rgb", "U_aleatoric (RGB)", lw=2)
+    _plot_if_present(axs2[0, 1], "ua_son", "U_aleatoric (Sonar)", lw=2)
+    axs2[0, 1].set_title("Mean Aleatoric Uncertainty (Validation)")
+    axs2[0, 1].set_xlabel("Epoch"); axs2[0, 1].set_ylabel("beta / (alpha - 1)")
+    axs2[0, 1].grid(True, alpha=0.3); axs2[0, 1].legend(fontsize=8)
+
+    _plot_if_present(axs2[1, 0], "ue_rgb", "U_epistemic (RGB)", lw=2)
+    _plot_if_present(axs2[1, 0], "ue_son", "U_epistemic (Sonar)", lw=2)
+    axs2[1, 0].set_title("Mean Epistemic Uncertainty (Validation)")
+    axs2[1, 0].set_xlabel("Epoch"); axs2[1, 0].set_ylabel("beta / (nu * (alpha - 1))")
+    axs2[1, 0].grid(True, alpha=0.3); axs2[1, 0].legend(fontsize=8)
+
+    _plot_if_present(axs2[1, 1], "w_son_echo", "E[pi_sonar] in beam (echo)", color="tab:orange", lw=2)
+    _plot_if_present(axs2[1, 1], "w_son_out", "E[pi_sonar] outside beam", color="tab:red", ls="--", lw=2)
+    if any("w_son_echo" in h for h in history):
+        axs2[1, 1].plot(epochs, [1.0 - h["w_son_echo"] for h in history if "w_son_echo" in h],
+                        color="tab:blue", lw=1.6, alpha=0.8, label="E[pi_rgb] in beam (echo)")
+    if best_epoch is not None:
+        axs2[1, 1].axvline(best_epoch, color="k", ls=":", lw=1.2, label=f"best epoch ({best_epoch})")
+    axs2[1, 1].set_title("Dirichlet Expected Weights E[pi_j | x]")
+    axs2[1, 1].set_xlabel("Epoch"); axs2[1, 1].set_ylabel("Weight [0, 1]")
+    axs2[1, 1].set_ylim(-0.02, 1.02)
+    axs2[1, 1].grid(True, alpha=0.3); axs2[1, 1].legend(fontsize=8)
+
+    fig2.tight_layout()
+    fig2.savefig(os.path.join(out_dir, "dirichlet_params.png"), dpi=130)
+    plt.close(fig2)
 
 
 def make_loader(specs, args, train):
@@ -242,6 +365,7 @@ def parse():
     ap.add_argument("--val", nargs="*", default=[])
     ap.add_argument("--test", nargs="*", default=[])
     ap.add_argument("--eval-only", default=None, help="saved fusion checkpoint (.pt) to evaluate")
+    ap.add_argument("--plot-only", default=None, help="existing history.json path to generate diagnostics.png & dirichlet_params.png")
     ap.add_argument("--rgb-ckpt", default="Old_training/baseline_rgb/best.pt", help="pretrained RGB UNetDepth checkpoint")
     ap.add_argument("--sonar-ckpt", default="Old_training/baseline_sonar/best.pt", help="pretrained SonarUNetDepth checkpoint")
     ap.add_argument("--out", default="fusion_nig")
@@ -298,6 +422,13 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     os.makedirs(args.out, exist_ok=True)
     print(f"device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
+
+    if args.plot_only:
+        hist = json.load(open(args.plot_only))
+        out_dir = os.path.dirname(os.path.abspath(args.plot_only))
+        save_diagnostic_plots(hist, out_dir)
+        print(f"saved {out_dir}/diagnostics.png and dirichlet_params.png")
+        return
 
     if args.eval_only:
         ck = torch.load(args.eval_only, map_location=device, weights_only=False)
@@ -366,11 +497,17 @@ def main():
 
     higher_better = (val_loader is not None and args.best_metric == "val_delta1")
     history, best = [], (-float("inf") if higher_better else float("inf"))
+    best_epoch = None
     no_improve = 0
 
     for epoch in range(1, args.epochs + 1):
         model.train()
-        t0, run_loss, mix_sum, l1_sum, n_batches = time.time(), 0.0, 0.0, 0.0, 0
+        t0 = time.time()
+        tr_sums = {
+            "loss": 0.0, "mix_nll": 0.0, "aux_nll": 0.0, "reg": 0.0, "l1_mix": 0.0,
+            "rgb_nll": 0.0, "son_nll": 0.0, "rgb_reg": 0.0, "son_reg": 0.0,
+        }
+        n_batches = 0
         for batch in train_loader:
             batch = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
             valid = batch["valid"] & (batch["depth"] <= args.max_depth)
@@ -392,16 +529,23 @@ def main():
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             sched.step()
-            run_loss += float(loss.item())
-            mix_sum += stats["mix_nll"]
-            l1_sum += stats["l1_mix"]
+            tr_sums["loss"] += float(loss.item())
+            for k in ("mix_nll", "aux_nll", "reg", "l1_mix", "rgb_nll", "son_nll", "rgb_reg", "son_reg"):
+                tr_sums[k] += stats[k]
             n_batches += 1
 
+        nb = max(n_batches, 1)
         rec = {
             "epoch": epoch,
-            "train_loss": run_loss / max(n_batches, 1),
-            "train_mix_nll": mix_sum / max(n_batches, 1),
-            "train_l1_mix": l1_sum / max(n_batches, 1),
+            "train_loss": tr_sums["loss"] / nb,
+            "train_mix_nll": tr_sums["mix_nll"] / nb,
+            "train_rgb_nll": tr_sums["rgb_nll"] / nb,
+            "train_son_nll": tr_sums["son_nll"] / nb,
+            "train_aux_nll": tr_sums["aux_nll"] / nb,
+            "train_reg": tr_sums["reg"] / nb,
+            "train_rgb_reg": tr_sums["rgb_reg"] / nb,
+            "train_son_reg": tr_sums["son_reg"] / nb,
+            "train_l1_mix": tr_sums["l1_mix"] / nb,
             "seconds": time.time() - t0,
         }
         if args.gating == "dirichlet":
@@ -413,14 +557,26 @@ def main():
 
         if val_loader:
             tab, info = evaluate(model, val_loader, device, args)
-            rec["val_loss"] = info["val_loss"]
-            rec["val_mix_nll"] = info["val_mix_nll"]
-            rec["val_l1_mix"] = info["val_l1_mix"]
-            rec["val_absrel"] = tab["all valid pixels"]["absrel"]
-            rec["val_rmse_m"] = tab["all valid pixels"]["rmse_m"]
-            rec["val_delta1"] = tab["all valid pixels"]["delta1"]
-            rec["w_son_echo"] = info["w_sonar_echo"]
-            rec["w_son_out"] = info["w_sonar_out"]
+            rec.update({
+                "val_loss": info["val_loss"],
+                "val_mix_nll": info["val_mix_nll"],
+                "val_rgb_nll": info["val_rgb_nll"],
+                "val_son_nll": info["val_son_nll"],
+                "val_aux_nll": info["val_aux_nll"],
+                "val_reg": info["val_reg"],
+                "val_rgb_reg": info["val_rgb_reg"],
+                "val_son_reg": info["val_son_reg"],
+                "val_l1_mix": info["val_l1_mix"],
+                "val_absrel": tab["all valid pixels"]["absrel"],
+                "val_rmse_m": tab["all valid pixels"]["rmse_m"],
+                "val_delta1": tab["all valid pixels"]["delta1"],
+                "ua_rgb": info["ua_rgb"],
+                "ua_son": info["ua_son"],
+                "ue_rgb": info["ue_rgb"],
+                "ue_son": info["ue_son"],
+                "w_son_echo": info["w_sonar_echo"],
+                "w_son_out": info["w_sonar_out"],
+            })
             score = rec[args.best_metric]
             metric_used = args.best_metric
         else:
@@ -429,8 +585,11 @@ def main():
 
         is_best = (score > best + args.min_delta) if higher_better else (score < best - args.min_delta)
         history.append(rec)
-        print("  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}" for k, v in rec.items())
-              + ("  *best" if is_best else ""))
+        print_keys = ("epoch", "train_loss", "train_mix_nll", "train_rgb_nll", "train_son_nll", "train_reg",
+                      "val_loss", "val_mix_nll", "val_rgb_nll", "val_son_nll", "val_reg",
+                      "val_absrel", "val_rmse_m", "val_delta1", "lambda_a", "lambda_e", "w_son_echo", "w_son_out")
+        print("  ".join(f"{k} {rec[k]:.4f}" if isinstance(rec[k], float) else f"{k} {rec[k]}"
+                        for k in print_keys if k in rec) + ("  *best" if is_best else ""))
 
         ck = {
             "model": model.state_dict(),
@@ -446,6 +605,7 @@ def main():
         torch.save(ck, os.path.join(args.out, "last.pt"))
         if is_best:
             best = score
+            best_epoch = epoch
             no_improve = 0
             torch.save(ck, os.path.join(args.out, "best.pt"))
         else:
@@ -453,6 +613,7 @@ def main():
         if args.save_every > 0 and epoch % args.save_every == 0:
             torch.save(ck, os.path.join(args.out, f"epoch_{epoch:03d}.pt"))
         json.dump(history, open(os.path.join(args.out, "history.json"), "w"), indent=2)
+        save_diagnostic_plots(history, args.out, best_epoch=best_epoch)
 
         if val_loader is not None and args.patience > 0 and no_improve >= args.patience:
             print(f"Early stopping at epoch {epoch}: {metric_used} did not improve for {args.patience} consecutive epochs.")
@@ -474,7 +635,7 @@ def main():
                 tab,
             )
     json.dump(results, open(os.path.join(args.out, "results.json"), "w"), indent=2)
-    print(f"\nsaved {args.out}/best.pt, last.pt, history.json, results.json")
+    print(f"\nsaved {args.out}/best.pt, last.pt, history.json, results.json, diagnostics.png, dirichlet_params.png")
 
 
 if __name__ == "__main__":

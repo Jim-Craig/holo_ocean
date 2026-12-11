@@ -259,4 +259,6 @@ def compute_multimodal_loss(y, valid, fusion_out, loss_mode="mixture_only", aux_
         "reg": reg_val,
         "rgb_nll": float(nll_stack[:, 0][valid].mean().item()),
         "son_nll": float(nll_stack[:, 1][valid].mean().item()),
+        "rgb_reg": float(reg_stack[:, 0][valid].mean().item()),
+        "son_reg": float(reg_stack[:, 1][valid].mean().item()),
     }
